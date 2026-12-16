@@ -1,0 +1,27 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+const raw=await readFile(new URL('../src/jira-live.js',import.meta.url),'utf8');
+const mod=await import('data:text/javascript;base64,'+Buffer.from(raw.replace("import.meta.env.VITE_JIRA_LIVE === 'true'",'true')).toString('base64'));
+const {makeLive}=mod;
+let error=false, wrong=false, calls=0, updates=0, stamp=null, nextPI=false;
+const states={overview:['closed','active','future','unmapped']};
+globalThis.fetch=async url=>{
+ calls++;
+ if(error)return new Response(JSON.stringify({message:'Denied'}),{status:502});
+ if(url.includes('/config'))return new Response(JSON.stringify({mode:'jira',currentPi:nextPI?'27.1':'26.4',pis:nextPI?[{id:'27.1',states},{id:'26.4',states}]:[{id:'26.4',states}]}));
+ const q=new URLSearchParams(url.split('?')[1]),pi=q.get('pi'),slot=Number(q.get('slot'));
+ return new Response(JSON.stringify({pi,slot,source:'jira',state:slot===1?'closed':'active',dataStatus:'ready',committed:30,added:5,removed:5,revisedTotal:wrong?35:30,completed:25,originalCompleted:22,additionalCompleted:3,readAt:'2026-12-16T06:00:00Z'}));
+};
+const live=makeLive(()=>updates++,v=>stamp=v);
+await live.configure();
+assert.equal(live.state('26.4','overview',1),'closed');
+assert.equal(await live.mappingChanged(),false);nextPI=true;assert.equal(await live.mappingChanged(),true);nextPI=false;
+await live.load('26.4','overview',1);
+assert.equal(live.get('26.4','overview',1).completed,25);
+assert.equal(stamp,'2026-12-16T06:00:00Z');
+const count=calls;
+await live.load('26.4','overview',1);await live.load('26.4','overview',3);await live.load('26.4','overview',4);assert.equal(calls,count);
+wrong=true;await live.load('26.4','overview',2);assert.equal(live.get('26.4','overview',2).dataStatus,'error');
+error=true;await live.configure(true);assert.equal(live.config,null);assert.equal(live.get('26.4','overview',1),null);assert.equal(live.error,'Denied');
+assert.ok(updates>3);
+console.log('PASS: Jira API data source, cache, future/unmapped, data validation, refresh failure clears data.');
