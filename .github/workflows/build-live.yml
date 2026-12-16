@@ -11,8 +11,7 @@ permissions:
   contents: read
 jobs:
   build:
-    # Never use company Jira secrets in a public repository.
-       runs-on: ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
