@@ -1,0 +1,120 @@
+name: Build Jira-connected application (private company repository)
+on:
+  workflow_dispatch:
+    inputs:
+      verify_jira:
+        description: "Optionally test approved Jira credentials (no Jira data in logs or artifacts)"
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    # Never use company Jira secrets in a public repository.
+    if: github.event.repository.private == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install
+      - name: Test frontend data contract
+        run: |
+          node frontend/tests/check-data-source.mjs
+          node frontend/tests/check-render.mjs
+      - name: Build live frontend (no credentials)
+        working-directory: frontend
+        env:
+          VITE_JIRA_LIVE: "true"
+        run: npm run build
+      - name: Package same-origin app
+        run: |
+          mkdir -p backend/src/main/resources/static
+          cp -R frontend/dist/. backend/src/main/resources/static/
+          mvn -B -f backend/pom.xml clean package
+      - name: Run synthetic calculation tests
+        run: |
+          mkdir -p /tmp/art-pulse-test
+          javac --release 17 --add-modules jdk.httpserver -d /tmp/art-pulse-test backend/src/main/java/com/example/artkpi/jira/JiraReadClient.java backend/src/main/java/com/example/artkpi/jira/SprintPredictability.java backend/src/main/java/com/example/artkpi/jira/PiCalendar.java backend/src/test/java/com/example/artkpi/jira/JiraReadClientSmokeTest.java backend/src/test/java/com/example/artkpi/jira/SprintPredictabilitySmokeTest.java backend/src/test/java/com/example/artkpi/jira/PiCalendarSmokeTest.java
+          java --add-modules jdk.httpserver -cp /tmp/art-pulse-test com.example.artkpi.jira.JiraReadClientSmokeTest
+          java -cp /tmp/art-pulse-test com.example.artkpi.jira.SprintPredictabilitySmokeTest
+          java -cp /tmp/art-pulse-test com.example.artkpi.jira.PiCalendarSmokeTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-pulse-live-app
+          path: backend/target/art-kpi-api-0.1.0.jar
+          if-no-files-found: error
+  verify:
+    if: github.event.repository.private == true && inputs.verify_jira
+    needs: build
+    runs-on: ubuntu-latest
+    environment: company-jira
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-pulse-live-app
+          path: app
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Verify approved Jira connection and one closed sprint
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY }}
+          JIRA_BOARD_IDS: ${{ secrets.JIRA_BOARD_IDS }}
+          JIRA_BOARD_MAP_JSON: ${{ secrets.JIRA_BOARD_MAP_JSON }}
+          SPRING_PROFILES_ACTIVE: jira-local
+        shell: bash
+        run: |
+          set -e
+          java -jar app/art-kpi-api-0.1.0.jar > /tmp/art-pulse-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -f /tmp/art-pulse-server.log' EXIT
+          python - <<'PY'
+          import urllib.request, urllib.parse, json, time, sys
+          base="http://127.0.0.1:8080"
+          def get(path, timeout=180):
+              with urllib.request.urlopen(base+path, timeout=timeout) as r:
+                  return json.load(r)
+          try:
+              for _ in range(60):
+                  try:
+                      get("/api/health",3)
+                      break
+                  except Exception:
+                      time.sleep(2)
+              else:
+                  raise RuntimeError("Startup failed")
+              if not get("/api/jira/check").get("connected"):
+                  raise RuntimeError("Connection failed")
+              cfg=get("/api/jira/live/config")
+              check=None
+              for pi in cfg["pis"]:
+                  for scope in ("Shift Planning","FEPLAS KPI Dashboard","Validation Portal"):
+                      for idx,state in enumerate(pi["states"][scope]):
+                          if state=="closed":
+                              check={"pi":pi["id"],"scope":scope,"slot":idx+1}
+                              break
+                      if check: break
+                  if check: break
+              if not check: raise RuntimeError("No closed sprint configured")
+              row=get("/api/jira/live/sprint?"+urllib.parse.urlencode(check),600)
+              if row.get("dataStatus")!="ready": raise RuntimeError("Sprint validation failed")
+              # Never print config, metrics, issue records, credentials, or upstream errors.
+              print("Jira connectivity and single-sprint aggregate verified.")
+          except Exception:
+              print("Verification failed. Check approved Jira access, scopes, mapping and backend configuration locally.")
+              sys.exit(1)
+          PY
