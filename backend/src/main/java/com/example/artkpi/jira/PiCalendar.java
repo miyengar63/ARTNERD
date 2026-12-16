@@ -46,9 +46,10 @@ final class PiCalendar {
             if(i+1<ordered.size()){
                 LocalDate next=ordered.get(i+1).getValue().start();
                 if(!next.isAfter(v.start()))throw new IllegalArgumentException("PI versions cannot have the same start date.");
-                // A same-day handover belongs to the next PI, not both.
-                if(next.equals(v.release()))end=next;
-                else if(next.isBefore(v.release()))throw new IllegalArgumentException("PI Fix Version date ranges overlap.");
+                // Release dates can overlap the start of the next PI.
+                // The next PI start is the exclusive boundary for sprint membership,
+                // while the actual release date is retained for display.
+                if(next.isBefore(end))end=next;
             }
             if(ChronoUnit.DAYS.between(v.start(),end)<4)throw new IllegalArgumentException("PI date range cannot accommodate four sprint slots.");
             windows.add(new Window(row.getKey(),v.start(),v.release(),end));
