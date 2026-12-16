@@ -1,4 +1,4 @@
-name: Build Jira-connected application (private company repository)
+name: Build Jira-connected application
 on:
   workflow_dispatch:
     inputs:
@@ -52,6 +52,7 @@ jobs:
           path: backend/target/art-kpi-api-0.1.0.jar
           if-no-files-found: error
   verify:
+    # Verify only from the trusted main branch using approved credentials.
     if: inputs.verify_jira && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
@@ -77,42 +78,101 @@ jobs:
         shell: bash
         run: |
           set -e
+
+          for key in JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_PROJECT_KEY JIRA_BOARD_IDS JIRA_BOARD_MAP_JSON; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "Missing secret: $key"
+              exit 1
+            fi
+          done
+
+          echo "All required secrets are configured."
+
           java -jar app/art-kpi-api-0.1.0.jar > /tmp/art-pulse-server.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; rm -f /tmp/art-pulse-server.log' EXIT
-          python - <<'PY'
-          import urllib.request, urllib.parse, json, time, sys
-          base="http://127.0.0.1:8080"
+
+          python - "$pid" <<'PYCODE'
+          import urllib.request, urllib.parse, urllib.error
+          import json, time, sys, os
+
+          base = "http://127.0.0.1:8080"
+
           def get(path, timeout=180):
-              with urllib.request.urlopen(base+path, timeout=timeout) as r:
+              with urllib.request.urlopen(base + path, timeout=timeout) as r:
                   return json.load(r)
+
+          stage = "Backend startup"
+
           try:
+              print("Step 1: Starting backend...", flush=True)
+
               for _ in range(60):
+                  os.kill(int(sys.argv[1]), 0)
                   try:
-                      get("/api/health",3)
+                      get("/api/health", 3)
                       break
                   except Exception:
                       time.sleep(2)
               else:
                   raise RuntimeError("Startup failed")
+
+              print("Backend started successfully.", flush=True)
+
+              stage = "Jira authentication"
+              print("Step 2: Testing Jira authentication...", flush=True)
+
               if not get("/api/jira/check").get("connected"):
                   raise RuntimeError("Connection failed")
-              cfg=get("/api/jira/live/config")
-              check=None
+
+              print("Jira connection successful.", flush=True)
+
+              stage = "PI and Sprint mapping"
+              print("Step 3: Discovering PIs and Sprints...", flush=True)
+              cfg = get("/api/jira/live/config")
+
+              print("PI and Sprint mapping successful.", flush=True)
+
+              stage = "Closed Sprint availability"
+              check = None
+
               for pi in cfg["pis"]:
-                  for scope in ("Shift Planning","FEPLAS KPI Dashboard","Validation Portal"):
-                      for idx,state in enumerate(pi["states"][scope]):
-                          if state=="closed":
-                              check={"pi":pi["id"],"scope":scope,"slot":idx+1}
+                  for scope in ("Shift Planning", "FEPLAS KPI Dashboard", "Validation Portal"):
+                      for idx, state in enumerate(pi["states"][scope]):
+                          if state == "closed":
+                              check = {"pi": pi["id"], "scope": scope, "slot": idx + 1}
                               break
-                      if check: break
-                  if check: break
-              if not check: raise RuntimeError("No closed sprint configured")
-              row=get("/api/jira/live/sprint?"+urllib.parse.urlencode(check),600)
-              if row.get("dataStatus")!="ready": raise RuntimeError("Sprint validation failed")
-              # Never print config, metrics, issue records, credentials, or upstream errors.
-              print("Jira connectivity and single-sprint aggregate verified.")
-          except Exception:
-              print("Verification failed. Check approved Jira access, scopes, mapping and backend configuration locally.")
+                      if check:
+                          break
+                  if check:
+                      break
+
+              if not check:
+                  print("No mapped closed Sprint found.")
+                  sys.exit(1)
+
+              stage = "Sprint calculation"
+              print("Step 4: Calculating Sprint metrics...", flush=True)
+
+              row = get("/api/jira/live/sprint?" + urllib.parse.urlencode(check), 600)
+
+              if row.get("dataStatus") != "ready":
+                  raise RuntimeError("Sprint validation failed")
+
+              print("All Jira verification tests passed.")
+
+          except urllib.error.HTTPError as e:
+              print(f"FAILED: {stage} - Backend HTTP status {e.code}")
+              if stage == "Jira authentication":
+                  try:
+                      jira_status = json.loads(e.read(8192)).get("jiraHttpStatus")
+                      if type(jira_status) is int and 100 <= jira_status <= 599:
+                          print(f"Jira HTTP status: {jira_status}")
+                  except Exception:
+                      pass
               sys.exit(1)
-          PY
+
+          except Exception:
+              print(f"FAILED: {stage}")
+              sys.exit(1)
+          PYCODE
