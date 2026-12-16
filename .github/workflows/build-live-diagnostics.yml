@@ -1,0 +1,217 @@
+name: Build Jira-connected application
+on:
+  workflow_dispatch:
+    inputs:
+      verify_jira:
+        description: "Optionally test approved Jira credentials (no Jira data in logs or artifacts)"
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install
+      - name: Test frontend data contract
+        run: |
+          node frontend/tests/check-data-source.mjs
+          node frontend/tests/check-render.mjs
+      - name: Build live frontend (no credentials)
+        working-directory: frontend
+        env:
+          VITE_JIRA_LIVE: "true"
+        run: npm run build
+      - name: Package same-origin app
+        run: |
+          mkdir -p backend/src/main/resources/static
+          cp -R frontend/dist/. backend/src/main/resources/static/
+          mvn -B -f backend/pom.xml clean package
+      - name: Run synthetic calculation tests
+        run: |
+          mkdir -p /tmp/art-pulse-test
+          javac --release 17 --add-modules jdk.httpserver -d /tmp/art-pulse-test backend/src/main/java/com/example/artkpi/jira/JiraReadClient.java backend/src/main/java/com/example/artkpi/jira/SprintPredictability.java backend/src/main/java/com/example/artkpi/jira/PiCalendar.java backend/src/test/java/com/example/artkpi/jira/JiraReadClientSmokeTest.java backend/src/test/java/com/example/artkpi/jira/SprintPredictabilitySmokeTest.java backend/src/test/java/com/example/artkpi/jira/PiCalendarSmokeTest.java
+          java --add-modules jdk.httpserver -cp /tmp/art-pulse-test com.example.artkpi.jira.JiraReadClientSmokeTest
+          java -cp /tmp/art-pulse-test com.example.artkpi.jira.SprintPredictabilitySmokeTest
+          java -cp /tmp/art-pulse-test com.example.artkpi.jira.PiCalendarSmokeTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: art-pulse-live-app
+          path: backend/target/art-kpi-api-0.1.0.jar
+          if-no-files-found: error
+  verify:
+    # Verify only from the trusted main branch using approved credentials.
+    if: inputs.verify_jira && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: MB-JIRA
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: art-pulse-live-app
+          path: app
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Verify approved Jira connection and one closed sprint
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_PROJECT_KEY: ${{ secrets.JIRA_PROJECT_KEY }}
+          JIRA_BOARD_IDS: ${{ secrets.JIRA_BOARD_IDS }}
+          JIRA_BOARD_MAP_JSON: ${{ secrets.JIRA_BOARD_MAP_JSON }}
+          SPRING_PROFILES_ACTIVE: jira-local
+        shell: bash
+        run: |
+          set -e
+
+          for key in JIRA_BASE_URL JIRA_EMAIL JIRA_API_TOKEN JIRA_PROJECT_KEY JIRA_BOARD_IDS JIRA_BOARD_MAP_JSON; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "Missing secret: $key"
+              exit 1
+            fi
+          done
+
+          echo "All required secrets are configured."
+
+          java -jar app/art-kpi-api-0.1.0.jar > /tmp/art-pulse-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -f /tmp/art-pulse-server.log' EXIT
+
+          python - "$pid" <<'PYCODE'
+          import urllib.request, urllib.parse, urllib.error
+          import json, time, sys, os
+
+          base = "http://127.0.0.1:8080"
+
+          def get(path, timeout=180):
+              with urllib.request.urlopen(base + path, timeout=timeout) as r:
+                  return json.load(r)
+
+          stage = "Backend startup"
+
+          try:
+              print("Step 1: Starting backend...", flush=True)
+
+              for _ in range(60):
+                  os.kill(int(sys.argv[1]), 0)
+                  try:
+                      get("/api/health", 3)
+                      break
+                  except Exception:
+                      time.sleep(2)
+              else:
+                  raise RuntimeError("Startup failed")
+
+              print("Backend started successfully.", flush=True)
+
+              stage = "Jira authentication"
+              print("Step 2: Testing Jira authentication...", flush=True)
+
+              if not get("/api/jira/check").get("connected"):
+                  raise RuntimeError("Connection failed")
+
+              print("Jira connection successful.", flush=True)
+
+              stage = "PI and Sprint mapping"
+              print("Step 3: Discovering PIs and Sprints...", flush=True)
+              cfg = get("/api/jira/live/config")
+
+              print("PI and Sprint mapping successful.", flush=True)
+
+              stage = "Closed Sprint availability"
+              check = None
+
+              for pi in cfg["pis"]:
+                  for scope in ("Shift Planning", "FEPLAS KPI Dashboard", "Validation Portal"):
+                      for idx, state in enumerate(pi["states"][scope]):
+                          if state == "closed":
+                              check = {"pi": pi["id"], "scope": scope, "slot": idx + 1}
+                              break
+                      if check:
+                          break
+                  if check:
+                      break
+
+              if not check:
+                  print("No mapped closed Sprint found.")
+                  sys.exit(1)
+
+              stage = "Sprint calculation"
+              print("Step 4: Calculating Sprint metrics...", flush=True)
+
+              row = get("/api/jira/live/sprint?" + urllib.parse.urlencode(check), 600)
+
+              if row.get("dataStatus") != "ready":
+                  raise RuntimeError("Sprint validation failed")
+
+              print("All Jira verification tests passed.")
+
+          except urllib.error.HTTPError as e:
+              print(f"FAILED: {stage} - Backend HTTP status {e.code}")
+              if stage == "Jira authentication":
+                  try:
+                      jira_status = json.loads(e.read(8192)).get("jiraHttpStatus")
+                      if type(jira_status) is int and 100 <= jira_status <= 599:
+                          print(f"Jira HTTP status: {jira_status}")
+                  except Exception:
+                      pass
+              elif stage == "PI and Sprint mapping":
+                  # Classify only known backend messages. Never print response contents.
+                  try:
+                      message = json.loads(e.read(8192)).get("message", "")
+                      reasons = [
+                          ("Jira rejected authentication", "Jira API authentication rejected for project/board access."),
+                          ("Jira denied access", "Jira permission or read-scope denied for project/board access."),
+                          ("Jira resource not found", "Jira project or board not found, or not visible to the account."),
+                          ("Jira rate limited", "Jira API rate limit reached."),
+                          ("Jira returned a redirect", "Unexpected Jira API redirect."),
+                          ("Could not reach Jira", "Network or TLS connection to Jira failed."),
+                          ("No PI Fix Versions found", "No supported PI Fix Version was found."),
+                          ("Maintain start and release dates", "At least one recognized PI Fix Version is missing a start or release date."),
+                          ("Invalid date range for PI", "A PI Fix Version has an invalid date range."),
+                          ("Duplicate Fix Version for PI", "Duplicate Fix Versions represent the same PI."),
+                          ("PI versions cannot have the same start date", "Two PI versions share a start date."),
+                          ("PI Fix Version date ranges overlap", "PI Fix Version date ranges overlap."),
+                          ("PI date range cannot accommodate", "A PI date range is too short."),
+                          ("No PI Fix Version has started", "No recognized PI has started."),
+                          ("Board map must contain distinct", "Board-map IDs are invalid, duplicated, or not listed in JIRA_BOARD_IDS."),
+                          ("Configure the Jira use-case board map", "Board map is missing or not a JSON object."),
+                          ("Set JIRA_PROJECT_KEY", "Invalid Jira project key."),
+                          ("Invalid JSON", "Invalid JSON in configuration or Jira response."),
+                          ("Invalid PI calendar date", "Invalid date format in Jira data."),
+                          ("Invalid Fix Version date", "Invalid Fix Version date format."),
+                          ("Multiple board sprints map to the same PI sprint slot", "Multiple Sprints fall in the same PI slot."),
+                          ("A sprint starts outside the expected four-slot PI cadence", "A Sprint starts outside the expected PI slot cadence."),
+                          ("Duplicate sprint across PIs or use cases", "A Sprint is mapped more than once across PIs or teams."),
+                          ("Invalid Jira sprint metadata", "Invalid Jira Sprint metadata."),
+                          ("pagination", "Jira Sprint pagination validation failed."),
+                          ("Unexpected Jira Fix Versions response", "Unexpected Fix Versions API response."),
+                          ("Invalid board sprint response", "Unexpected board Sprint API response."),
+                          ("Invalid or duplicate Jira sprint ID", "Invalid or duplicate Jira Sprint ID."),
+                      ]
+                      reason = next((label for marker, label in reasons if marker in message),
+                                    "Unclassified mapping error; inspect the backend locally.")
+                      print("Mapping diagnostic: " + reason)
+                  except Exception:
+                      print("Mapping diagnostic unavailable; inspect the backend locally.")
+              sys.exit(1)
+
+          except Exception:
+              print(f"FAILED: {stage}")
+              sys.exit(1)
+          PYCODE
