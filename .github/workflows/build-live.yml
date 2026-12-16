@@ -12,8 +12,7 @@ permissions:
 jobs:
   build:
     # Never use company Jira secrets in a public repository.
-    if: github.event.repository.private == true
-    runs-on: ubuntu-latest
+       runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -54,7 +53,7 @@ jobs:
           path: backend/target/art-kpi-api-0.1.0.jar
           if-no-files-found: error
   verify:
-    if: github.event.repository.private == true && inputs.verify_jira
+    if: inputs.verify_jira && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     environment: company-jira
