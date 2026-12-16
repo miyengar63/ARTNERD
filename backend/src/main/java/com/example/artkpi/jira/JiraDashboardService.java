@@ -143,8 +143,11 @@ final class JiraDashboardService {
             }
             discovered.put(team,entries);
         }
-        List<Pi> pis=new ArrayList<>(); Set<Long> used=new HashSet<>();
+        List<Pi> pis=new ArrayList<>();
         for(PiCalendar.Window window:selection.visible()){
+            // The same Sprint may be in two PI date windows. Only guard against
+            // duplicate Sprints within one PI's aggregated use-case scope.
+            Set<Long> used=new HashSet<>();
             Map<String,List<Slot>> teamSlots=new LinkedHashMap<>();
             for(String team:TEAMS){
                 List<PiCalendar.Slot> aligned;
@@ -152,7 +155,7 @@ final class JiraDashboardService {
                 catch(IllegalArgumentException e){throw fail("PI "+window.id()+" / "+team+": "+e.getMessage());}
                 List<Slot> slots=new ArrayList<>();
                 for(PiCalendar.Slot slot:aligned){
-                    if(slot.sprintId()!=null&&!used.add(slot.sprintId()))throw fail("Duplicate sprint across PIs or use cases.");
+                    if(slot.sprintId()!=null&&!used.add(slot.sprintId()))throw fail("Duplicate sprint within a PI across use cases.");
                     slots.add(new Slot(boards.get(team),slot.sprintId(),slot.name(),slot.state()));
                 }
                 teamSlots.put(team,List.copyOf(slots));
