@@ -56,7 +56,7 @@ jobs:
     if: inputs.verify_jira && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
-    environment: company-jira
+    environment: MB-JIRA
     steps:
       - uses: actions/download-artifact@v4
         with:
